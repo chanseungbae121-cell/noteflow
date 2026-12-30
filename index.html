@@ -2808,6 +2808,69 @@
         if (isStylusTouchEvent(e)) e.preventDefault();
       }, { passive: false });
 
+      // Smooth Two-Finger Pinch-to-Zoom (zooms note/PDF pages only, keeping toolbars fixed)
+      let pinchState = null;
+
+      function getTouchDistAndMid(t1, t2) {
+        return {
+          dist: Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY),
+          midX: (t1.clientX + t2.clientX) / 2,
+          midY: (t1.clientY + t2.clientY) / 2
+        };
+      }
+
+      viewport.addEventListener('touchstart', (e) => {
+        if (state.view !== 'editor') return;
+        if (e.touches && e.touches.length === 2 && !isStylusTouchEvent(e)) {
+          clearTimeout(longPressTimer);
+          clearTimeout(drawHoldTimer);
+          clearTimeout(scribbleTimer);
+          if (isDrawing && currentStroke && currentStroke.points.length <= 6) {
+            isDrawing = false;
+            currentStroke = null;
+            drawingPointerId = null;
+            renderCanvas();
+          }
+          twoFingerPan = null;
+          isPanning = false;
+          const { dist, midX, midY } = getTouchDistAndMid(e.touches[0], e.touches[1]);
+          const vpRect = viewport.getBoundingClientRect();
+          pinchState = {
+            startDist: Math.max(12, dist),
+            startZoom: state.zoom,
+            contentX: (viewport.scrollLeft + midX - vpRect.left) / state.zoom,
+            contentY: (viewport.scrollTop + midY - vpRect.top) / state.zoom
+          };
+        }
+      }, { passive: false });
+
+      viewport.addEventListener('touchmove', (e) => {
+        if (!pinchState || !e.touches || e.touches.length !== 2) return;
+        e.preventDefault();
+        const { dist, midX, midY } = getTouchDistAndMid(e.touches[0], e.touches[1]);
+        const targetZoom = pinchState.startZoom * (dist / pinchState.startDist);
+        applyZoom(targetZoom);
+        const vpRect = viewport.getBoundingClientRect();
+        viewport.scrollLeft = Math.max(0, pinchState.contentX * state.zoom - (midX - vpRect.left));
+        viewport.scrollTop = Math.max(0, pinchState.contentY * state.zoom - (midY - vpRect.top));
+      }, { passive: false });
+
+      function clearPinchIfDone(e) {
+        if (!e.touches || e.touches.length < 2) {
+          pinchState = null;
+        }
+      }
+      viewport.addEventListener('touchend', clearPinchIfDone, { passive: true });
+      viewport.addEventListener('touchcancel', clearPinchIfDone, { passive: true });
+
+      // Trackpad pinch-to-zoom (Ctrl + wheel)
+      viewport.addEventListener('wheel', (e) => {
+        if (state.view === 'editor' && e.ctrlKey) {
+          e.preventDefault();
+          applyZoom(state.zoom * (1 - e.deltaY * 0.004));
+        }
+      }, { passive: false });
+
       function scrollToPageIndex(idx, smooth = true) {
         const pagesStack = document.getElementById('pages-stack');
         if (!pagesStack) return;
@@ -2996,6 +3059,9 @@
         if (activePointers.has(e.pointerId)) {
           activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
         }
+
+        // Skip pointer pan while two-finger pinch-to-zoom is active
+        if (pinchState) return;
 
         // Two-finger smooth scroll & vertical page turn
         if (twoFingerPan && activePointers.size >= 2) {
@@ -3450,7 +3516,7 @@
 
       // Zoom handling
       function applyZoom(newZoom) {
-        state.zoom = Math.max(0.5, Math.min(2.2, Math.round(newZoom * 100) / 100));
+        state.zoom = Math.max(0.5, Math.min(2.5, Math.round(newZoom * 100) / 100));
         const scaledW = Math.round(PAGE_W * state.zoom) + 'px';
         const scaledH = Math.round(PAGE_H * state.zoom) + 'px';
         paperStage.style.transform = `scale(${state.zoom})`;
@@ -4762,17 +4828,10 @@
         }
       }
 
-      function captureCurrentPageBase64() {
+      async function captureCurrentPageBase64() {
         const pg = getActivePage();
-        const snap = document.createElement('canvas');
-        snap.width = PAGE_W;
-        snap.height = PAGE_H;
-        const sctx = snap.getContext('2d');
-        drawPaperBackground(sctx, PAGE_W, PAGE_H, pg.template, pg.tone, pg.bgImage);
-        pg.strokes.filter(st => st.tool === 'highlighter').forEach(st => drawStroke(sctx, st, false));
-        drawTexts(sctx, pg.texts, pg.tone);
-        pg.strokes.filter(st => st.tool !== 'highlighter').forEach(st => drawStroke(sctx, st, false));
-        return snap.toDataURL('image/png').split(',')[1];
+        const snap = await renderPageToOffscreenCanvas(pg, 1.5);
+        return snap.toDataURL('image/jpeg', 0.90).split(',')[1];
       }
 
       function insertTextToCurrentNote(content) {
@@ -4889,15 +4948,16 @@
 
           const parts = [
             {
-              text: `당신은 NoteFlow 필기 앱에 내장된 Google Gemini AI 어시스턴트입니다. 한국어로 명확하고 간결하게 답하세요.\n노트 제목: ${nb.title} (페이지 ${state.activePageIndex + 1})\n페이지 텍스트: ${pageTexts || '(없음)'}\n\n사용자 요청: ${cleanPrompt}`
+              text: `첨부된 이미지는 앱 툴바와 UI를 완전히 제외한 순수 PDF/노트 페이지 본문입니다. 앱 화면이나 툴바에 대한 언급 없이 오직 페이지 안의 PDF 내용과 사용자의 필기 내용만을 바탕으로 한국어로 명확하고 간결하게 답하세요.\n노트 제목: ${nb.title} (${state.activePageIndex + 1} / ${nb.pages.length}페이지)\n페이지 텍스트: ${pageTexts || '(없음)'}\n\n사용자 요청: ${cleanPrompt}`
             }
           ];
 
           if (geminiAttachPage.checked) {
+            const pageB64 = await captureCurrentPageBase64();
             parts.push({
               inline_data: {
-                mime_type: 'image/png',
-                data: captureCurrentPageBase64()
+                mime_type: 'image/jpeg',
+                data: pageB64
               }
             });
           }
