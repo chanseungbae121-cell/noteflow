@@ -2100,13 +2100,21 @@
         targetCtx.restore();
       }
 
-      function setupCanvasDPR() {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = PAGE_W * dpr;
-        canvas.height = PAGE_H * dpr;
+      let currentCanvasBackingScale = 0;
+      let canvasRescaleTimer = null;
+
+      function setupCanvasDPR(force = false) {
+        const baseDpr = Math.max(window.devicePixelRatio || 2, 2);
+        const targetScale = Math.min(4.0, Math.max(2.5, Math.round(baseDpr * Math.max(1, state.zoom) * 4) / 4));
+        if (!force && Math.abs(targetScale - currentCanvasBackingScale) < 0.2) return;
+        currentCanvasBackingScale = targetScale;
+        canvas.width = Math.round(PAGE_W * targetScale);
+        canvas.height = Math.round(PAGE_H * targetScale);
         canvas.style.width = PAGE_W + 'px';
         canvas.style.height = PAGE_H + 'px';
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.setTransform(targetScale, 0, 0, targetScale, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
       }
 
       function renderCanvas() {
@@ -2954,11 +2962,46 @@
           return;
         }
 
-        // Hand tool: touch uses native scroll, mouse drags to pan
+        // Universal stationary long-press (420ms) opens Radial Quick Toolbar in ANY tool (pen, eraser, laser, highlighter, lasso, text, pan)
+        clearTimeout(longPressTimer);
+        if (activePointers.size === 1 && (!state.pencilOnly || e.pointerType !== 'touch')) {
+          longPressStart = { x: e.clientX, y: e.clientY };
+          longPressTimer = setTimeout(() => {
+            if (activePointers.size !== 1 || !longPressStart) return;
+            // Cancel any tiny accidental stroke / laser dot / lasso / pan / empty text box
+            if (currentStroke && currentStroke.points.length <= 3) {
+              currentStroke = null;
+            }
+            if (activeLaserTrail && activeLaserTrail.points.length <= 3) {
+              const idx = laserTrails.indexOf(activeLaserTrail);
+              if (idx >= 0) laserTrails.splice(idx, 1);
+              activeLaserTrail = null;
+            }
+            lassoPath = [];
+            isDrawing = false;
+            isPanning = false;
+            drawingPointerId = null;
+            panPointerId = null;
+            if (activeTextEditor && activeTextEditor.textarea && !activeTextEditor.textarea.value.trim()) {
+              commitTextEditor();
+            }
+            updateCanvasTouchAction();
+            renderCanvas();
+            openRadialToolbar(longPressStart.x, longPressStart.y);
+          }, 420);
+        }
+
+        // Hand tool: touch uses native scroll, mouse/pen drags to pan (and holding opens radial toolbar)
         if (state.tool === 'pan') {
           if (e.pointerType === 'touch') {
+            clearTimeout(longPressTimer);
+            longPressStart = null;
             activePointers.delete(e.pointerId);
             return;
+          }
+          if (e.pointerType === 'pen') {
+            e.preventDefault();
+            canvas.style.touchAction = 'none';
           }
           isPanning = true;
           panPointerId = e.pointerId;
@@ -2971,21 +3014,6 @@
           canvas.style.cursor = 'grabbing';
           try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
           return;
-        }
-
-        // Start stationary long-press detection for Squeeze quick toolbar (420ms, single pointer only)
-        clearTimeout(longPressTimer);
-        if (activePointers.size === 1) {
-          longPressStart = { x: e.clientX, y: e.clientY };
-          longPressTimer = setTimeout(() => {
-            if (activePointers.size === 1 && isDrawing && currentStroke && currentStroke.points.length <= 2) {
-              isDrawing = false;
-              currentStroke = null;
-              drawingPointerId = null;
-              renderCanvas();
-              openRadialToolbar(longPressStart.x, longPressStart.y);
-            }
-          }, 420);
         }
 
         const pt = getCanvasPoint(e);
@@ -3531,6 +3559,14 @@
         }
         btnZoomReset.textContent = Math.round(state.zoom * 100) + '%';
         updateHoverCursorStyle();
+        clearTimeout(canvasRescaleTimer);
+        canvasRescaleTimer = setTimeout(() => {
+          const prevScale = currentCanvasBackingScale;
+          setupCanvasDPR();
+          if (currentCanvasBackingScale !== prevScale && state.notebooks && state.notebooks.length > 0) {
+            renderCanvas();
+          }
+        }, 120);
       }
 
       function fitZoomToViewport() {
@@ -5324,7 +5360,7 @@
         for (let i = 1; i <= maxPages; i++) {
           const pdfPage = await pdf.getPage(i);
           const vp1 = pdfPage.getViewport({ scale: 1 });
-          const scale = Math.min(1.6, Math.max(1.0, (PAGE_W * 1.4) / vp1.width));
+          const scale = Math.min(2.4, Math.max(1.5, (PAGE_W * 2.2) / vp1.width));
           const vp = pdfPage.getViewport({ scale });
           const off = document.createElement('canvas');
           off.width = Math.round(vp.width);
